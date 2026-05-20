@@ -17,9 +17,10 @@ import {
   Users,
 } from "lucide-react";
 import Link from "next/link";
-import type { ReactNode } from "react";
-import { lazy, useEffect, useMemo, useRef, useState } from "react";
+import type { ClipboardEvent as ReactClipboardEvent, ReactNode } from "react";
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type UseFormReturn, useFieldArray, useForm } from "react-hook-form";
+import { toast } from "sonner";
 import { AgentIconPicker } from "@/components/agent-icon-picker";
 import {
   type ProfileLabel,
@@ -95,6 +96,10 @@ import {
   transformCatalogItemToFormValues,
   transformFormToApiData,
 } from "./mcp-catalog-form.utils";
+import {
+  type HydrationPayload,
+  parseMcpConfigPaste,
+} from "./mcp-config-paste-parser";
 import { ReinstallConfirmBar } from "./reinstall-confirm-bar";
 
 const { useIdentityProviders } = config.enterpriseFeatures.core
@@ -599,10 +604,12 @@ export function McpCatalogForm({
   const showByosOption = useFeature("byosEnabled");
 
   // Use field array for environment variables
-  const { fields, append, remove } = useFieldArray({
-    control: form.control,
-    name: "localConfig.environment",
-  });
+  const { fields, append, remove, replace: replaceEnvironment } = useFieldArray(
+    {
+      control: form.control,
+      name: "localConfig.environment",
+    },
+  );
 
   // Use field array for envFrom (existing K8s Secrets/ConfigMaps)
   const {
@@ -629,6 +636,7 @@ export function McpCatalogForm({
     fields: additionalHeaderFields,
     append: appendAdditionalHeader,
     remove: removeAdditionalHeader,
+    replace: replaceAdditionalHeaders,
   } = useFieldArray({
     control: form.control,
     name: "additionalHeaders",
@@ -637,6 +645,88 @@ export function McpCatalogForm({
   const [headerDialog, setHeaderDialog] = useState<
     { mode: "add" } | { mode: "edit"; index: number } | null
   >(null);
+
+  /**
+   * Smart-paste handler for MCP server config inputs.
+   *
+   * Detects pasted JSON in any of the common catalog shapes (plain args
+   * array, Claude Desktop / Cursor `mcpServers`, VS Code / Copilot
+   * `servers`, or a bare server object) and hydrates the corresponding
+   * form fields in one shot — Command, Arguments, Environment, Transport
+   * Type, URL, and Headers as applicable.
+   *
+   * Non-JSON paste (e.g. newline-separated args) falls through to the
+   * default textarea behavior unchanged.
+   */
+  const applyConfigHydration = useCallback(
+    (payload: HydrationPayload) => {
+      const setOpts = { shouldDirty: true, shouldTouch: true };
+      const filled: string[] = [];
+
+      if (payload.command !== undefined) {
+        form.setValue("localConfig.command", payload.command, setOpts);
+        filled.push("Command");
+      }
+      if (payload.arguments !== undefined) {
+        form.setValue("localConfig.arguments", payload.arguments, setOpts);
+        filled.push("Arguments");
+      }
+      if (payload.environment !== undefined) {
+        replaceEnvironment(payload.environment);
+        form.setValue("localConfig.environment", payload.environment, setOpts);
+        filled.push("Environment");
+      }
+      if (payload.transportType !== undefined) {
+        form.setValue(
+          "localConfig.transportType",
+          payload.transportType,
+          setOpts,
+        );
+        filled.push("Transport");
+      }
+      if (payload.url !== undefined) {
+        form.setValue("serverUrl", payload.url, setOpts);
+        filled.push("Server URL");
+      }
+      if (payload.headers !== undefined && payload.headers.length > 0) {
+        replaceAdditionalHeaders(
+          payload.headers.map((h) => ({
+            name: h.name,
+            value: h.value,
+            includeBearerPrefix: false,
+          })),
+        );
+        filled.push("Headers");
+      }
+
+      const formatLabel = {
+        "json-array": "JSON arguments array",
+        "mcp-servers": "Claude Desktop / Cursor config",
+        servers: "VS Code / Copilot config",
+        "single-server": "MCP server config",
+      }[payload.detected as Exclude<typeof payload.detected, "none">];
+
+      const nameSuffix = payload.name ? ` ("${payload.name}")` : "";
+      toast.success(`Detected ${formatLabel}${nameSuffix}`, {
+        description:
+          filled.length > 0
+            ? `Filled: ${filled.join(", ")}.`
+            : "Nothing to fill — server entry was empty.",
+      });
+    },
+    [form, replaceEnvironment, replaceAdditionalHeaders],
+  );
+
+  const handleSmartPaste = useCallback(
+    (event: ReactClipboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      const pasted = event.clipboardData?.getData("text") ?? "";
+      const result = parseMcpConfigPaste(pasted);
+      if (result.detected === "none") return; // fall through to default paste
+      event.preventDefault();
+      applyConfigHydration(result);
+    },
+    [applyConfigHydration],
+  );
 
   // Fetch available k8s docker-registry secrets for the "existing" dropdown
   const { data: k8sSecrets = [] } = useK8sImagePullSecrets();
@@ -1054,6 +1144,7 @@ export function McpCatalogForm({
                             className="font-mono"
                             autoComplete={MCP_CONFIG_AUTOCOMPLETE}
                             {...field}
+                            onPaste={handleSmartPaste}
                           />
                         </FormControl>
                         <FormDescription>
@@ -1077,11 +1168,19 @@ export function McpCatalogForm({
                         </FormLabel>
                         <FormControl>
                           <Textarea
-                            placeholder={`/path/to/server.js\n--verbose`}
+                            placeholder={`/path/to/server.js\n--verbose\n\nor paste a JSON config from Claude Desktop / VS Code / Cursor`}
                             className="font-mono min-h-20"
                             {...field}
+                            onPaste={handleSmartPaste}
                           />
                         </FormControl>
+                        <FormDescription>
+                          Tip: paste a full MCP server JSON config (Claude
+                          Desktop <code>mcpServers</code>, VS Code{" "}
+                          <code>servers</code>, or a JSON args array) and we
+                          will auto-fill Command, Arguments, Environment, and
+                          Transport for you.
+                        </FormDescription>
                         <FormMessage />
                       </FormItem>
                     )}
